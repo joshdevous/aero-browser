@@ -12,11 +12,15 @@ const CHROME_HEIGHT: f64 = 76.0;
 
 /// Convert a Tauri app URL (tauri://localhost/settings) back to aero:// format.
 /// Returns the original URL if it's not a Tauri app URL.
+/// In dev mode the URL is http://localhost:1420/path instead of tauri://localhost/path.
 fn to_aero_url(url: &str) -> String {
     // Tauri app URLs look like: tauri://localhost/path or https://tauri.localhost/path
+    // In dev mode: http://localhost:1420/path
     let path = if let Some(path) = url.strip_prefix("tauri://localhost") {
         Some(path)
     } else if let Some(path) = url.strip_prefix("https://tauri.localhost") {
+        Some(path)
+    } else if let Some(path) = url.strip_prefix("http://localhost:1420") {
         Some(path)
     } else {
         None
@@ -34,7 +38,7 @@ fn to_aero_url(url: &str) -> String {
 }
 
 /// Helper: get the content area size (below the chrome)
-fn get_content_size(app: &AppHandle) -> Result<(f64, f64), String> {
+pub fn get_content_size(app: &AppHandle) -> Result<(f64, f64), String> {
     let window = app.get_window("main").ok_or("Main window not found")?;
     let size = window.inner_size().map_err(|e| e.to_string())?;
     let scale = window.scale_factor().map_err(|e| e.to_string())?;
@@ -49,10 +53,184 @@ fn get_content_size(app: &AppHandle) -> Result<(f64, f64), String> {
 }
 
 /// Get the current chrome height (for positioning content webviews)
-fn get_chrome_height(app: &AppHandle) -> f64 {
+pub fn get_chrome_height(app: &AppHandle) -> f64 {
     app.try_state::<ChromeHeight>()
         .map(|ch| ch.get())
         .unwrap_or(CHROME_HEIGHT)
+}
+
+/// Destroy an existing tab webview and recreate it with a new URL.
+/// Used when navigating between external↔internal origins (can't cross schemes).
+/// Keeps the same tab label and state — only the webview is replaced.
+/// MUST be async to avoid WebView2 deadlock on Windows.
+pub async fn rebuild_tab_webview(
+    app: &AppHandle,
+    label: &str,
+    webview_url: WebviewUrl,
+) -> Result<(), String> {
+    // Close the existing webview
+    if let Some(wv) = app.get_webview(label) {
+        wv.close().map_err(|e| e.to_string())?;
+    }
+
+    // Small delay to allow WebView2 to clean up
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    let window = app.get_window("main").ok_or("Main window not found")?;
+    let (width, content_height) = get_content_size(app)?;
+    let chrome_h = get_chrome_height(app);
+
+    let label_owned = label.to_string();
+    let label_for_load = label_owned.clone();
+    let app_for_load = app.clone();
+    let app_for_new_window = app.clone();
+
+    let webview = tauri::webview::WebviewBuilder::new(&label_owned, webview_url)
+        .on_new_window(move |url, _features| {
+            let _ = app_for_new_window.emit("open_in_new_tab", url.to_string());
+            tauri::webview::NewWindowResponse::Deny
+        })
+        .on_page_load(move |webview, payload| {
+            let loading = match payload.event() {
+                tauri::webview::PageLoadEvent::Started => true,
+                tauri::webview::PageLoadEvent::Finished => false,
+            };
+
+            let tab_manager = app_for_load.state::<TabManager>();
+            let url_str = to_aero_url(&payload.url().to_string());
+            let label_clone = label_for_load.clone();
+
+            tab_manager.update_tab(&label_clone, |tab| {
+                tab.is_loading = loading;
+                tab.url = url_str.clone();
+
+                if !loading {
+                    if tab.nav_traversing {
+                        tab.nav_traversing = false;
+                    } else {
+                        let current = if tab.nav_pos >= 0 && (tab.nav_pos as usize) < tab.nav_stack.len() {
+                            Some(tab.nav_stack[tab.nav_pos as usize].as_str())
+                        } else {
+                            None
+                        };
+                        if current != Some(&url_str) {
+                            let new_pos = tab.nav_pos + 1;
+                            tab.nav_stack.truncate(new_pos as usize);
+                            tab.nav_stack.push(url_str.clone());
+                            tab.nav_pos = new_pos;
+                        }
+                    }
+                    tab.can_go_back = tab.nav_pos > 0;
+                    tab.can_go_forward = (tab.nav_pos as usize) < tab.nav_stack.len() - 1;
+                }
+            });
+
+            let (can_go_back, can_go_forward) = tab_manager
+                .get_tab(&label_clone)
+                .map(|t| (t.can_go_back, t.can_go_forward))
+                .unwrap_or((false, false));
+
+            let _ = app_for_load.emit("tab_updated", serde_json::json!({
+                "label": label_clone,
+                "loading": loading,
+                "url": url_str,
+                "can_go_back": can_go_back,
+                "can_go_forward": can_go_forward,
+            }));
+
+            // Record history (skip internal pages)
+            if !loading
+                && !url_str.starts_with("aero://")
+                && !url_str.starts_with("about:")
+                && !url_str.starts_with("tauri://")
+                && !url_str.starts_with("https://tauri.localhost")
+            {
+                if let Some(db) = app_for_load.try_state::<Database>() {
+                    let title = tab_manager
+                        .get_tab(&label_clone)
+                        .and_then(|t| {
+                            if t.title.is_empty() || t.title == "New Tab" {
+                                None
+                            } else {
+                                Some(t.title)
+                            }
+                        });
+                    let _ = db.history_add_visit(&url_str, title.as_deref());
+                }
+            }
+
+            // Inject helpers when page finishes loading
+            if !loading {
+                let label_inject = label_clone.clone();
+                let _ = webview.eval(&format!(
+                    r#"
+                    (function() {{
+                        if (window.__aeroInjected) return;
+                        window.__aeroInjected = true;
+                        var label = '{}';
+                        function sendTitle() {{
+                            window.__TAURI_INTERNALS__?.invoke('__tab_title_update', {{
+                                label: label, title: document.title || ''
+                            }}).catch(function(){{}});
+                        }}
+                        sendTitle();
+                        var titleObs = new MutationObserver(sendTitle);
+                        var titleEl = document.querySelector('title');
+                        if (titleEl) titleObs.observe(titleEl, {{ childList: true }});
+                        function sendFavicon() {{
+                            var link = document.querySelector('link[rel*="icon"]');
+                            var faviconUrl = link ? link.href : '';
+                            if (!faviconUrl) {{ try {{ faviconUrl = new URL('/favicon.ico', window.location.origin).href; }} catch(e) {{}} }}
+                            window.__TAURI_INTERNALS__?.invoke('__tab_favicon_update', {{
+                                label: label, favicon: faviconUrl || ''
+                            }}).catch(function(){{}});
+                        }}
+                        sendFavicon();
+                        var faviconObs = new MutationObserver(sendFavicon);
+                        var headEl = document.querySelector('head');
+                        if (headEl) faviconObs.observe(headEl, {{ childList: true, subtree: true }});
+                        var statusEl = document.createElement('div');
+                        statusEl.id = '__aero_status';
+                        statusEl.style.cssText = 'position:fixed;bottom:0;left:0;max-width:50%;padding:2px 8px;background:rgba(38,38,38,0.95);border-top:1px solid rgba(64,64,64,0.8);border-right:1px solid rgba(64,64,64,0.8);border-top-right-radius:4px;color:rgba(163,163,163,1);font-size:12px;font-family:system-ui,sans-serif;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;z-index:2147483647;display:none;pointer-events:none;transition:opacity 0.15s;';
+                        document.documentElement.appendChild(statusEl);
+                        statusEl.textContent = 'Loading...';
+                        statusEl.style.display = 'block';
+                        function hideLoading() {{ if (statusEl.textContent === 'Loading...') statusEl.style.display = 'none'; }}
+                        if (document.readyState === 'complete') hideLoading();
+                        else {{ window.addEventListener('load', hideLoading); setTimeout(hideLoading, 2000); }}
+                        var lastHref = '';
+                        document.addEventListener('mouseover', function(e) {{
+                            var a = e.target.closest('a[href]');
+                            var href = a ? a.href : '';
+                            if (href !== lastHref) {{ lastHref = href; if (href) {{ statusEl.textContent = href; statusEl.style.display = 'block'; }} else {{ statusEl.style.display = 'none'; }} }}
+                        }}, true);
+                    }})();
+                    "#,
+                    label_inject
+                ));
+            }
+        })
+        .on_navigation(|_url| true);
+
+    // Determine visibility — only show if this is the active tab
+    let tab_manager = app.state::<TabManager>();
+    let is_active = tab_manager.get_active_tab().as_deref() == Some(label);
+
+    window
+        .add_child(
+            webview,
+            LogicalPosition::new(0.0, chrome_h),
+            LogicalSize::new(width, content_height),
+        )
+        .map_err(|e| format!("Failed to recreate tab webview: {}", e))?;
+
+    if !is_active {
+        if let Some(wv) = app.get_webview(label) {
+            let _ = wv.hide();
+        }
+    }
+
+    Ok(())
 }
 
 /// Create a new tab webview and register it in state.
@@ -627,6 +805,213 @@ pub fn close_context_menu(app: AppHandle) -> Result<(), String> {
         let _ = window.close();
     }
     Ok(())
+}
+
+/// Show address bar autocomplete suggestions as a popup window on top of everything.
+/// Uses the same popup window pattern as context menus — separate borderless OS window.
+/// The popup is unfocused so the address bar retains keyboard input.
+/// MUST be async to avoid WebView2 deadlock on Windows.
+#[command]
+pub async fn show_suggestions_popup(
+    app: AppHandle,
+    items: Vec<serde_json::Value>,
+    selected_index: i32,
+) -> Result<(), String> {
+    // Close any existing suggestions popup
+    close_suggestions_popup(app.clone())?;
+
+    if items.is_empty() {
+        return Ok(());
+    }
+
+    // Position: below the toolbar, spanning most of the window width
+    let main_window = app.get_window("main").ok_or("Main window not found")?;
+    let main_pos = main_window.outer_position().map_err(|e| e.to_string())?;
+    let main_size = main_window.inner_size().map_err(|e| e.to_string())?;
+    let scale = main_window.scale_factor().map_err(|e| e.to_string())?;
+
+    let window_width = main_size.width as f64 / scale;
+    let chrome_h = get_chrome_height(&app);
+
+    // Popup position: below chrome, with padding to align with address bar
+    // Address bar has: NavigationControls (~120px) + gap + AddressBar (flex-1)
+    // Simplified: offset from left by ~120px, extend to ~right edge minus padding
+    let pad_left = 120.0;
+    let pad_right = 8.0;
+    let popup_width = (window_width - pad_left - pad_right).max(200.0);
+    let screen_x = (main_pos.x as f64 / scale) + pad_left;
+    let screen_y = (main_pos.y as f64 / scale) + chrome_h;
+
+    // Account for window title bar offset (outer vs inner position difference)
+    // outer_position gives the window frame position; we need content area
+    let outer_size = main_window.outer_size().map_err(|e| e.to_string())?;
+    let title_bar_height = (outer_size.height as f64 - main_size.height as f64) / scale;
+    let screen_y = screen_y + title_bar_height;
+
+    // Each suggestion: title line + URL line + padding = ~42px, plus 2px border
+    let item_height = 42.0;
+    let popup_height = (items.len() as f64 * item_height) + 2.0;
+
+    // Build suggestion HTML
+    let mut html = String::from(
+        r#"<!DOCTYPE html><html><head><style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        html, body { background: #262626; overflow: hidden; margin: 0; height: 100%; }
+        .list { background: #262626; border: 1px solid #404040; border-radius: 6px;
+                font-family: system-ui, -apple-system, sans-serif; min-height: 100%; }
+        .item { padding: 6px 12px; cursor: pointer; user-select: none; }
+        .item:hover, .item.selected { background: #404040; }
+        .title { color: #d4d4d4; font-size: 13px; white-space: nowrap;
+                 overflow: hidden; text-overflow: ellipsis; }
+        .url { color: #737373; font-size: 11px; white-space: nowrap;
+               overflow: hidden; text-overflow: ellipsis; }
+        </style></head><body><div class="list">"#,
+    );
+
+    for (i, item) in items.iter().enumerate() {
+        let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        let url = item.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        let display_title = if title.is_empty() { url } else { title };
+        let selected = if i as i32 == selected_index { " selected" } else { "" };
+        html.push_str(&format!(
+            r#"<div class="item{}" onclick="window.location='aero://suggestion/{}';">
+                <div class="title">{}</div>
+                <div class="url">{}</div>
+            </div>"#,
+            selected,
+            i,
+            html_escape(display_title),
+            html_escape(url),
+        ));
+    }
+
+    html.push_str("</div></body></html>");
+
+    // Store items for later retrieval when a suggestion is clicked
+    // We'll encode the URLs in the navigation interception
+    let items_clone = items.clone();
+
+    // Create popup window — unfocused so address bar keeps keyboard input
+    let popup = tauri::window::WindowBuilder::new(&app, "suggestions")
+        .title("")
+        .inner_size(popup_width, popup_height)
+        .position(screen_x, screen_y)
+        .decorations(false)
+        .resizable(false)
+        .skip_taskbar(true)
+        .always_on_top(true)
+        .focused(false)
+        .transparent(true)
+        .build()
+        .map_err(|e| format!("Failed to create suggestions window: {}", e))?;
+
+    // Close popup when main window moves or resizes
+    let app_for_move = app.clone();
+    popup.on_window_event(move |event| {
+        match event {
+            tauri::WindowEvent::Focused(true) => {
+                // If popup somehow gets focus, push it back to the address bar
+                if let Some(ui) = app_for_move.get_webview("browser-ui") {
+                    let _ = ui.set_focus();
+                }
+            }
+            _ => {}
+        }
+    });
+
+    // Build webview with navigation interception for suggestion clicks
+    let webview_url = WebviewUrl::External(
+        "about:blank".parse().map_err(|e| format!("Invalid URL: {}", e))?
+    );
+
+    let app_for_nav = app.clone();
+    let webview = tauri::webview::WebviewBuilder::new("suggestions-wv", webview_url)
+        .transparent(true)
+        .auto_resize()
+        .on_navigation(move |url| {
+            let url_str = url.to_string();
+            if url_str.starts_with("aero://suggestion/") {
+                let index_str = url_str.trim_start_matches("aero://suggestion/");
+
+                if index_str == "close" {
+                    // Escape pressed in popup
+                    if let Some(w) = app_for_nav.get_window("suggestions") {
+                        let _ = w.close();
+                    }
+                    return false;
+                }
+
+                if let Ok(index) = index_str.parse::<usize>() {
+                    if let Some(item) = items_clone.get(index) {
+                        let selected_url = item.get("url")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        // Close popup
+                        if let Some(w) = app_for_nav.get_window("suggestions") {
+                            let _ = w.close();
+                        }
+                        // Emit event with the selected URL
+                        let _ = app_for_nav.emit("suggestion_selected", serde_json::json!({
+                            "url": selected_url,
+                        }));
+                    }
+                }
+                return false;
+            }
+            url_str == "about:blank" || url_str == "about:blank/"
+        });
+
+    popup
+        .add_child(
+            webview,
+            LogicalPosition::new(0.0, 0.0),
+            LogicalSize::new(popup_width, popup_height),
+        )
+        .map_err(|e| format!("Failed to add suggestions webview: {}", e))?;
+
+    // Inject HTML
+    if let Some(wv) = app.get_webview("suggestions-wv") {
+        let escaped = html.replace('\\', "\\\\").replace('`', "\\`");
+        let _ = wv.eval(&format!("document.open();document.write(`{}`);document.close();", escaped));
+    }
+
+    Ok(())
+}
+
+/// Update the selected suggestion in the popup without recreating it.
+/// Much faster than closing and reopening the window.
+#[command]
+pub fn update_suggestions_selection(app: AppHandle, selected_index: i32) -> Result<(), String> {
+    if let Some(wv) = app.get_webview("suggestions-wv") {
+        let _ = wv.eval(&format!(
+            r#"
+            document.querySelectorAll('.item').forEach((el, i) => {{
+                el.classList.toggle('selected', i === {});
+            }});
+            "#,
+            selected_index
+        ));
+    }
+    Ok(())
+}
+
+/// Close the suggestions popup window
+#[command]
+pub fn close_suggestions_popup(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_window("suggestions") {
+        let _ = window.close();
+    }
+    Ok(())
+}
+
+/// Simple HTML escaping for user-generated content in popup HTML
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 /// Focus the browser-ui webview (used when global shortcuts need to interact with UI)

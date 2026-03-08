@@ -33,6 +33,9 @@ pub fn run() {
             commands::tabs::ui_set_height,
             commands::tabs::show_context_menu,
             commands::tabs::close_context_menu,
+            commands::tabs::show_suggestions_popup,
+            commands::tabs::update_suggestions_selection,
+            commands::tabs::close_suggestions_popup,
             // Navigation commands
             commands::navigation::navigate_to,
             commands::navigation::navigate_back,
@@ -82,6 +85,14 @@ pub fn run() {
                 .map_err(|e| format!("Failed to seed settings: {}", e))?;
             db.seed_bookmarks()
                 .map_err(|e| format!("Failed to seed bookmarks: {}", e))?;
+            // Check if bookmarks bar should be visible on startup
+            let show_bar = db.settings_get("show_bookmarks_bar")
+                .unwrap_or(None)
+                .map(|v| v == "true")
+                .unwrap_or(false);
+            let chrome_height_state = app.state::<ChromeHeight>();
+            chrome_height_state.set_bookmarks_bar(show_bar);
+
             app.manage(db);
 
             let width = 1280.0_f64;
@@ -98,17 +109,19 @@ pub fn run() {
                 .build()?;
 
             // Browser UI webview (SvelteKit app) — only covers the chrome area (top 76px)
+            // NOTE: Do NOT use auto_resize() here — it would expand browser-ui to fill the window,
+            // overlapping content webviews. We manage the size manually via ChromeHeight state.
             let ui_webview = tauri::webview::WebviewBuilder::new(
                 "browser-ui",
                 WebviewUrl::App("index.html".into()),
             )
-            .transparent(true)
-            .auto_resize();
+            .transparent(true);
 
+            let initial_chrome_h = chrome_height_state.get();
             window.add_child(
                 ui_webview,
                 LogicalPosition::new(0.0, 0.0),
-                LogicalSize::new(width, CHROME_HEIGHT),
+                LogicalSize::new(width, initial_chrome_h),
             )?;
 
             // Listen for window events — resize webviews and close context menu on move
@@ -134,14 +147,20 @@ pub fn run() {
                         // Resize all content webviews
                         let _ = commands::tabs::tab_resize_all(app_handle.clone());
 
-                        // Close context menu popup if open
+                        // Close popups if open
                         if let Some(w) = app_handle.get_window("ctx-menu") {
+                            let _ = w.close();
+                        }
+                        if let Some(w) = app_handle.get_window("suggestions") {
                             let _ = w.close();
                         }
                     }
                     tauri::WindowEvent::Moved(_) => {
-                        // Close context menu popup when main window moves
+                        // Close popups when main window moves
                         if let Some(w) = app_handle.get_window("ctx-menu") {
+                            let _ = w.close();
+                        }
+                        if let Some(w) = app_handle.get_window("suggestions") {
                             let _ = w.close();
                         }
                     }

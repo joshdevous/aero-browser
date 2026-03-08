@@ -1,10 +1,11 @@
-use tauri::{command, AppHandle, Emitter, Manager};
+use tauri::{command, AppHandle, Emitter, Manager, WebviewUrl};
 
 use crate::state::tab_state::TabManager;
+use crate::commands::tabs::rebuild_tab_webview;
 
 /// Convert an aero:// URL to the corresponding SvelteKit app route path.
 /// Returns None if the URL is not an aero:// URL.
-fn resolve_aero_url(url: &str) -> Option<String> {
+pub fn resolve_aero_url(url: &str) -> Option<String> {
     if let Some(page) = url.strip_prefix("aero://") {
         let page = page.trim_end_matches('/');
         if page.is_empty() {
@@ -13,6 +14,15 @@ fn resolve_aero_url(url: &str) -> Option<String> {
         return Some(format!("/{}", page));
     }
     None
+}
+
+/// Check if a URL is an internal aero:// URL or a Tauri app URL.
+/// In dev mode the URL is http://localhost:1420/path.
+fn is_internal_url(url: &str) -> bool {
+    url.starts_with("aero://")
+        || url.starts_with("tauri://localhost")
+        || url.starts_with("https://tauri.localhost")
+        || url.starts_with("http://localhost:1420")
 }
 
 /// Helper: update can_go_back/forward from nav_stack/nav_pos, then emit event.
@@ -42,7 +52,9 @@ fn emit_nav_state(app: &AppHandle, label: &str) {
     }));
 }
 
-/// Navigate the active tab (or a specific tab) to a URL
+/// Navigate the active tab (or a specific tab) to a URL.
+/// When crossing between external↔internal origins, the webview must be
+/// destroyed and recreated because WebView2 can't navigate across schemes.
 #[command]
 pub async fn navigate_to(
     app: AppHandle,
@@ -54,41 +66,73 @@ pub async fn navigate_to(
         .or_else(|| tab_manager.get_active_tab())
         .ok_or("No active tab")?;
 
-    let webview = app
-        .get_webview(&target_label)
-        .ok_or("Tab webview not found")?;
+    // Determine if current webview is internal or external
+    let current_url = tab_manager
+        .get_tab(&target_label)
+        .map(|t| t.url.clone())
+        .unwrap_or_default();
+    let currently_internal = is_internal_url(&current_url);
+    let target_is_internal = url.starts_with("aero://");
 
-    // Handle aero:// internal URLs — navigate to SvelteKit app route
-    if let Some(route) = resolve_aero_url(&url) {
-        // Construct the Tauri app URL for the given route
-        // On Linux: https://tauri.localhost/route, on Windows: tauri://localhost/route
-        let tauri_url = if cfg!(target_os = "windows") {
-            format!("tauri://localhost{}", route)
+    // If crossing between internal↔external, we need to recreate the webview
+    if currently_internal != target_is_internal {
+        let webview_url = if target_is_internal {
+            let route = resolve_aero_url(&url).unwrap_or_else(|| "/".to_string());
+            WebviewUrl::App(route.into())
         } else {
-            format!("https://tauri.localhost{}", route)
+            WebviewUrl::External(
+                url.parse().map_err(|e| format!("Invalid URL: {}", e))?,
+            )
         };
-        let parsed: url::Url = tauri_url
-            .parse()
-            .map_err(|e| format!("Invalid app URL: {}", e))?;
-        webview.navigate(parsed).map_err(|e| e.to_string())?;
+
+        // Set URL before rebuild — on_page_load handler will manage nav_stack
+        tab_manager.update_tab(&target_label, |tab| {
+            tab.url = url.clone();
+            tab.is_loading = true;
+        });
+
+        rebuild_tab_webview(&app, &target_label, webview_url).await?;
+    } else if target_is_internal {
+        // Internal→internal: use client-side navigation (works in both dev and prod)
+        let route = resolve_aero_url(&url).unwrap_or_else(|| "/".to_string());
+        let webview = app
+            .get_webview(&target_label)
+            .ok_or("Tab webview not found")?;
+        webview
+            .eval(&format!("window.location.pathname = '{}'", route))
+            .map_err(|e| e.to_string())?;
+
+        // Push onto nav stack (truncate any forward history)
+        tab_manager.update_tab(&target_label, |tab| {
+            tab.url = url.clone();
+            tab.is_loading = true;
+            let new_pos = tab.nav_pos + 1;
+            tab.nav_stack.truncate(new_pos as usize);
+            tab.nav_stack.push(url.clone());
+            tab.nav_pos = new_pos;
+        });
+        emit_nav_state(&app, &target_label);
     } else {
+        // External→external: normal navigation
         let parsed_url: url::Url = url
             .parse()
             .map_err(|e| format!("Invalid URL: {}", e))?;
+        let webview = app
+            .get_webview(&target_label)
+            .ok_or("Tab webview not found")?;
         webview.navigate(parsed_url).map_err(|e| e.to_string())?;
+
+        // Push onto nav stack (truncate any forward history)
+        tab_manager.update_tab(&target_label, |tab| {
+            tab.url = url.clone();
+            tab.is_loading = true;
+            let new_pos = tab.nav_pos + 1;
+            tab.nav_stack.truncate(new_pos as usize);
+            tab.nav_stack.push(url.clone());
+            tab.nav_pos = new_pos;
+        });
+        emit_nav_state(&app, &target_label);
     }
-
-    // Push onto nav stack (truncate any forward history)
-    tab_manager.update_tab(&target_label, |tab| {
-        tab.url = url.clone();
-        tab.is_loading = true;
-        let new_pos = tab.nav_pos + 1;
-        tab.nav_stack.truncate(new_pos as usize);
-        tab.nav_stack.push(url.clone());
-        tab.nav_pos = new_pos;
-    });
-
-    emit_nav_state(&app, &target_label);
 
     Ok(())
 }

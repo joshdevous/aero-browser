@@ -1,5 +1,7 @@
 <script>
+	import { onMount } from 'svelte'
 	import { invoke } from '@tauri-apps/api/core'
+	import { listen } from '@tauri-apps/api/event'
 	import { Lock, Globe, Settings, Star } from 'lucide-svelte'
 	import { resolveInput, isAeroUrl } from '$lib/utils/url.js'
 	import { history } from '$lib/stores/history.js'
@@ -14,6 +16,41 @@
 	let suggestions = $state([])
 	let selectedIndex = $state(-1)
 	let debounceTimer = $state(null)
+
+	// Show/hide the suggestions popup window (renders on top of content webviews)
+	$effect(() => {
+		if (suggestions.length > 0 && isFocused) {
+			invoke('show_suggestions_popup', {
+				items: suggestions.map((s) => ({ title: s.title || '', url: s.url })),
+				selectedIndex,
+			}).catch(() => {})
+		} else {
+			invoke('close_suggestions_popup').catch(() => {})
+		}
+	})
+
+	// When only selectedIndex changes (not the items), update highlight without recreating popup
+	$effect(() => {
+		if (suggestions.length > 0 && isFocused && selectedIndex >= 0) {
+			invoke('update_suggestions_selection', { selectedIndex }).catch(() => {})
+		}
+	})
+
+	// Listen for suggestion clicks from the popup window
+	onMount(async () => {
+		const unlisten = await listen('suggestion_selected', (event) => {
+			const { url: selectedUrl } = event.payload
+			if (selectedUrl) {
+				suggestions = []
+				selectedIndex = -1
+				invoke('navigate_to', { url: selectedUrl }).catch((err) => {
+					console.error('Navigation failed:', err)
+				})
+				inputEl?.blur()
+			}
+		})
+		return () => unlisten()
+	})
 
 	// Sync input value with active tab URL when not focused
 	$effect(() => {
@@ -63,11 +100,12 @@
 
 	async function handleSubmit(e) {
 		e.preventDefault()
-		suggestions = []
 
 		// If a suggestion is selected, use its URL
 		if (selectedIndex >= 0 && selectedIndex < suggestions.length) {
 			const selected = suggestions[selectedIndex]
+			suggestions = []
+			selectedIndex = -1
 			try {
 				await invoke('navigate_to', { url: selected.url })
 				inputEl?.blur()
@@ -77,6 +115,7 @@
 			return
 		}
 
+		suggestions = []
 		const resolved = resolveInput(inputValue)
 		if (!resolved) return
 
@@ -95,12 +134,12 @@
 	}
 
 	function handleBlur() {
-		// Delay to allow suggestion click to fire
+		// Delay to allow popup suggestion click to fire via event
 		setTimeout(() => {
 			isFocused = false
 			suggestions = []
 			selectedIndex = -1
-		}, 150)
+		}, 200)
 	}
 
 	function handleKeydown(e) {
@@ -122,17 +161,6 @@
 			if (suggestions.length > 0) {
 				selectedIndex = Math.max(selectedIndex - 1, -1)
 			}
-		}
-	}
-
-	async function selectSuggestion(item) {
-		suggestions = []
-		selectedIndex = -1
-		try {
-			await invoke('navigate_to', { url: item.url })
-			inputEl?.blur()
-		} catch (err) {
-			console.error('Navigation failed:', err)
 		}
 	}
 
@@ -181,21 +209,4 @@
 			</button>
 		{/if}
 	</div>
-
-	<!-- Autocomplete suggestions -->
-	{#if suggestions.length > 0 && isFocused}
-		<div class="absolute top-full left-0 right-0 mt-1 bg-neutral-800 border border-neutral-700 rounded shadow-lg z-50 overflow-hidden">
-			{#each suggestions as item, i}
-				<button
-					type="button"
-					onmousedown={() => selectSuggestion(item)}
-					class="flex flex-col w-full px-3 py-1.5 text-left hover:bg-neutral-700 transition-colors
-						{i === selectedIndex ? 'bg-neutral-700' : ''}"
-				>
-					<span class="text-sm text-neutral-200 truncate">{item.title || item.url}</span>
-					<span class="text-xs text-neutral-500 truncate">{item.url}</span>
-				</button>
-			{/each}
-		</div>
-	{/if}
 </form>
